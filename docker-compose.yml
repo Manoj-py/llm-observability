@@ -1,0 +1,172 @@
+name: llm-observability
+
+# One-command local stack. Brought up incrementally across phases; today it
+# runs Postgres, Kafka (KRaft, no Zookeeper), a one-shot migrator, and the three
+# Go services. The web UI, Prometheus and Grafana are added in later phases.
+
+x-service-env: &service-env
+  ENVIRONMENT: docker
+  POSTGRES_URL: postgres://postgres:postgres@postgres:5432/llmobs?sslmode=disable
+  KAFKA_BROKERS: kafka:9092
+  INGESTION_URL: http://ingestion-api:8081
+  CHAT_PORT: "8080"
+  INGESTION_API_PORT: "8081"
+  WORKER_METRICS_PORT: "8082"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: llmobs
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d llmobs"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.8.0
+    ports:
+      - "9094:9094" # EXTERNAL listener for host clients (localhost:9094)
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+
+  # One-shot: applies both schemas, then exits 0. Separate goose version tables
+  # (goose_chat / goose_obs) keep the two migration histories independent.
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: ../deploy/migrate.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >
+        goose -dir /migrations/chat -table goose_chat
+        postgres "postgres://postgres:postgres@postgres:5432/llmobs?sslmode=disable" up &&
+        goose -dir /migrations/obs -table goose_obs
+        postgres "postgres://postgres:postgres@postgres:5432/llmobs?sslmode=disable" up
+    restart: "no"
+
+  chat:
+    build:
+      context: ./backend
+      args:
+        SERVICE: chat
+    environment:
+      <<: *service-env
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      ingestion-api:
+        condition: service_started
+
+  ingestion-api:
+    build:
+      context: ./backend
+      args:
+        SERVICE: ingestion-api
+    environment:
+      <<: *service-env
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8081:8081"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  ingestion-worker:
+    build:
+      context: ./backend
+      args:
+        SERVICE: ingestion-worker
+    environment:
+      <<: *service-env
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8082:8082"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build:
+      context: ./apps/web
+    environment:
+      CHAT_API_URL: http://chat:8080
+    ports:
+      - "3000:3000"
+    depends_on:
+      - chat
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - chat
+      - ingestion-api
+      - ingestion-worker
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      - "3001:3000" # host 3001 (3000 is the web UI)
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  pgdata:
+  kafkadata:
+  grafanadata:

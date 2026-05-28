@@ -1,0 +1,36 @@
+version: "2"
+sql:
+  # chat domain: conversations + messages
+  - engine: "postgresql"
+    queries: "./internal/chat/repository/queries"
+    schema: "./internal/chat/repository/migrations"
+    gen:
+      go:
+        package: "repository"
+        out: "./internal/chat/repository/sqlc"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+        emit_empty_slices: true
+        overrides: &overrides
+          - db_type: "timestamptz"
+            go_type: "time.Time"
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "text"
+            go_type:
+              type: "string"
+
+  # observability domain: inference_logs
+  - engine: "postgresql"
+    queries: "./internal/ingestion/repository/queries"
+    schema: "./internal/ingestion/repository/migrations"
+    gen:
+      go:
+        package: "repository"
+        out: "./internal/ingestion/repository/sqlc"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+        emit_empty_slices: true
+        overrides: *overrides

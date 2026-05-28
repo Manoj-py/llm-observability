@@ -1,0 +1,49 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: llm-observability
+
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - kafka.yaml
+  - migrate-job.yaml
+  - backend.yaml
+  - prometheus.yaml
+  - grafana.yaml
+  - web.yaml
+
+# Non-secret config shared by all services (mirrors the compose service-env).
+configMapGenerator:
+  - name: app-config
+    literals:
+      - ENVIRONMENT=k8s
+      - CHAT_PORT=8080
+      - INGESTION_API_PORT=8081
+      - WORKER_METRICS_PORT=8082
+      - POSTGRES_URL=postgres://postgres:postgres@postgres:5432/llmobs?sslmode=disable
+      - KAFKA_BROKERS=kafka:9092
+      - INGESTION_URL=http://ingestion-api:8081
+      - GROQ_BASE_URL=https://api.groq.com/openai/v1
+  # Reuse the exact same config files the compose stack uses.
+  - name: prometheus-config
+    files:
+      - prometheus.yml=../prometheus/prometheus.yml
+  - name: grafana-datasources
+    files:
+      - datasource.yml=../grafana/provisioning/datasources/datasource.yml
+  - name: grafana-dashboard-provider
+    files:
+      - provider.yml=../grafana/provisioning/dashboards/provider.yml
+  - name: grafana-dashboards
+    files:
+      - llm-observability.json=../grafana/dashboards/llm-observability.json
+
+# Provider API keys come from a gitignored secrets.env (copy secrets.env.example).
+secretGenerator:
+  - name: app-secrets
+    envs:
+      - secrets.env
+
+generatorOptions:
+  disableNameSuffixHash: true

@@ -1,0 +1,24 @@
+# Runs goose against both schemas, then completes. Re-runnable (goose is
+# idempotent). Uses the same migrate image as docker-compose.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: llm-observability/migrate:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: app-config
+          command:
+            - sh
+            - -c
+            - >
+              goose -dir /migrations/chat -table goose_chat postgres "$POSTGRES_URL" up &&
+              goose -dir /migrations/obs -table goose_obs postgres "$POSTGRES_URL" up
